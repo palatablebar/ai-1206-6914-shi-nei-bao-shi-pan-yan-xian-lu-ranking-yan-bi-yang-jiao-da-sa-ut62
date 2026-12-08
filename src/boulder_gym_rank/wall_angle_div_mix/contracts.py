@@ -14,6 +14,7 @@ class AngleQuotaSpec:
     target_k: int = 8
     window_size: int = 3
     max_consecutive_same_angle: int = 1
+    max_consecutive_same_setter: int = 1
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,7 @@ class WallAngleDivMixCandidate:
     rerank_score: float
     send_probability: float = 0.5
     v_grade: int = 3
+    setter_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,7 @@ class DiversifiedRouteEntry:
     v_grade: int
     constraint_relaxed: bool
     mix_reason: str
+    setter_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -62,3 +65,4 @@ class WallAngleMixResult:
     window_violations_after: int
     relaxed_count: int
     angle_distribution: dict[str, int] = field(default_factory=dict)
+    max_consecutive_setter_observed: int = 0

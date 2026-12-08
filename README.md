@@ -11,11 +11,11 @@ Indoor bouldering route ranking, wall-angle diversification, and reset-age reran
 - **Climber Context Preparation (`climber_ctx_prep`)**: Normalizes member wingspan, V-grade band, mixed-timezone timestamps, and deduplicates send histories while isolating malformed requests with explicit reason codes.
 - **Welford Feature Standardization (`hold_welford_norm`)**: Computes single-pass Welford mean and variance over hold spacing, wall tilt, grade gap, crux density, and incut scores with frozen inference snapshots and zero-variance protection.
 - **Send Probability Ranking (`send_prob_ranker`)**: Performs shifted LogSumExp and Softmax calibration with temperature scaling and masked element-wise batch invariance.
-- **Wall-Angle Diversification (`wall_angle_div_mix`)**: Allocates conserved `Decimal` slot quotas across `slab`, `vertical`, `overhang`, and `roof` walls via the Largest Remainder Method and enforces sliding-window non-consecutive mixing.
+- **Wall-Angle Diversification (`wall_angle_div_mix`)**: Allocates conserved `Decimal` slot quotas across `slab`, `vertical`, `overhang`, and `roof` walls via the Largest Remainder Method, enforces exact-length sliding-window non-consecutive mixing and same-setter staggering, treats per-angle quotas as hard caps, and annotates every relaxed pick with its compromise reason.
 - **Reset-Age Reranking (`reset_age_rerank`)**: Filters routes against half-open `[set_at, strip_at)` reset intervals and applies exponential half-life freshness weighting.
 - **Policy Versioning Vault (`route_policy_vault`)**: Manages versioned angle quota and decay policies in SQLite WAL using `BEGIN IMMEDIATE` optimistic locks and broadcasts `config_hash` invalidations to downstream caches.
 - **Audit Ledger & Export (`boulder_rank_log`)**: Persists ranking decisions and strip-window interceptions in SQLite WAL and publishes atomic JSON snapshots via `os.replace`.
-- **Offline Evaluation (`climb_ndcg_eval`)**: Reports NDCG@K, MRR, wall-angle coverage ratio, and Shannon entropy with guarded handling for empty candidate lists, empty relevant sets, and all-zero gains.
+- **Offline Evaluation (`climb_ndcg_eval`)**: Reports NDCG@K, MRR, wall-angle coverage ratio, and Shannon entropy with guarded handling for empty candidate lists, empty relevant sets, and all-zero gains; aligns eligibility with the online strip （拆线） intercept ledger and flags mistakenly pushed invalid routes.
 
 ## Quick Start
 

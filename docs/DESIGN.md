@@ -25,6 +25,11 @@
 | 混合无效填充位批推理 | 批内重新统计或未屏蔽填充位导致同一线路得分漂移 | 推理态锁定冻结 Welford 统计量，逐条元素打分且无效掩码严格排除出 Softmax 分母 | `src/boulder_gym_rank/send_prob_ranker/service.py` | `tests/test_send_prob_ranker.py::TestSendProbRanker::test_masked_batch_invariance_vs_single` |
 | 换线拆线日临界时刻 `t == strip_at` | 闭区间判断误将当日已拆线路继续推荐给会员 | 强制半开区间 `[set_at, strip_at)` 与 `strip_dt <= set_dt` 退化区间拦截 | `src/boulder_gym_rank/reset_age_rerank/service.py` | `tests/test_reset_age_rerank.py::TestResetAgeRerank::test_half_open_boundary_excludes_strip_at` |
 | 仰角目标比例循环小数舍入 | 各仰角独立四舍五入后总配额偏离目标 `top_k` | 全程 `Decimal` 运算配合最大余额法分配余数并校验守恒和 | `src/boulder_gym_rank/wall_angle_div_mix/service.py` | `tests/test_wall_angle_div_mix.py::TestWallAngleDivMix::test_decimal_largest_remainder_quota_conservation` |
+| 仰角滑窗长度多算一位 | 窗内含候选共 `window_size + 1` 个位置，误伤合法排位 | 仅取末尾 `window_size - 1` 个已选条目参与检查，违规统计同样按精确窗长切片 | `src/boulder_gym_rank/wall_angle_div_mix/service.py` | `tests/test_wall_angle_div_mix.py::TestWallAngleDivMix::test_sliding_window_counts_exact_configured_length` |
+| 拆线/过滤后候选池变化 | 无候选仰角仍占幻影配额，守配额则扎堆、打散则超配额 | 全部配比仰角显式携带可用数（缺失即 0）重算配额；各仰角入选数不得超过配额硬上限，让步顺序为先定线员错开再仰角滑窗，并在推单 `mix_reason` 注明让步原因 | `src/boulder_gym_rank/wall_angle_div_mix/service.py` | `tests/test_wall_angle_div_mix.py::TestWallAngleDivMix::test_angle_hard_cap_never_exceeded` |
+| 同一定线员候选连排 | 推单连续出现同一定线员作品，体验扎堆 | 滑窗检查同长设定，能错开同一定线员就不连排（`max_consecutive_same_setter`），不可避免时降级为 `SETTER_STAGGER_RELAXED` | `src/boulder_gym_rank/wall_angle_div_mix/service.py` | `tests/test_wall_angle_div_mix.py::TestWallAngleDivMix::test_same_setter_staggered_when_possible` |
+| 候选输入顺序扰动 | 打乱候选顺序后入选线路或排位漂移 | 确定性排序键 `(-rerank_score, -send_probability, route_id)` + 全量重洗配额，任意重试入选与排位一致 | `src/boulder_gym_rank/wall_angle_div_mix/service.py` | `tests/test_wall_angle_div_mix.py::TestWallAngleDivMix::test_input_permutation_invariance_with_setters_and_shuffles` |
+| 离线评测资格与线上不一致 | 已拆失效线路混入推单无法识别 | 评测按线上推荐时的拆线拦截台账对齐资格，推单中误推的失效线路标记进 `invalid_pushed_route_ids` 并汇总 | `src/boulder_gym_rank/climb_ndcg_eval/service.py`、`src/boulder_gym_rank/rerank_engine.py` | `tests/test_end_to_end.py::TestEndToEnd::test_e2e_eval_alignment_flags_stripped_pushes` |
 | 策略版本并发写入冲突 | 携带旧版本号的提交无条件覆盖当前生效配额规则 | SQLite WAL `BEGIN IMMEDIATE` 事务内校验 `expected_version`，冲突抛出异常并回滚 | `src/boulder_gym_rank/route_policy_vault/service.py` | `tests/test_route_policy_vault.py::TestRoutePolicyVault::test_stale_version_publish_rejected` |
 | 策略换版/回切后下游缓存复用 | 精排计划、换线过滤和台账摘要仍命中旧配置哈希结果 | 重算 `config_hash` 并向 `send_prob_ranker`、`reset_age_rerank`、`boulder_rank_log` 广播失效 | `src/boulder_gym_rank/route_policy_vault/service.py` | `tests/test_route_policy_vault.py::TestRoutePolicyVault::test_config_hash_broadcast_invalidation` |
 | 离线评测无相关完攀或空候选集 | 直接除以 `IDCG` 或 `len(relevant)` 触发 `ZeroDivisionError` | 显式分桶 `EMPTY_CANDIDATES`、`EMPTY_RELEVANT`、`ALL_ZERO_GAINS` 并安全返回 `0.0` | `src/boulder_gym_rank/climb_ndcg_eval/service.py` | `tests/test_climb_ndcg_eval.py::TestClimbNdcgEval::test_empty_candidates_and_empty_relevant_safe_return` |
@@ -32,6 +37,7 @@
 ## 4. 核心一致性与工程不变式
 - **版本单调与传播一致性**：`policy_revisions` 版本号在 `BEGIN IMMEDIATE` 事务内严格递增，仅允许单一 `is_active = 1` 修订生效；每次发布或回切必刷新 `config_hash` 并同步清空下游三个缓存持有人。
 - **批不变性与配置配额守恒**：同一会员与有效候选线路在 `batch=1` 与混合无效填充位批推理中，校准得分与 Softmax 权重差异 `< 1e-9`；任意正权仰角配置下分配的名额总和恒等于 `min(target_k, available_count)`。
+- **仰角硬上限与让步有序**：各仰角最终入选数永不超过配额硬上限；软约束按"定线员错开 → 仰角滑窗"顺序让步，让步条目在推单中以 `mix_reason` 显式注明，候选输入顺序不影响入选线路与排位。
 - **原子持久化与可重放性**：台账导出先写入同目录临时文件并调用 `os.fsync()`，再通过 `os.replace()` 原子替换目标路径；所有核心算法与样例数据在确定性输入下重复执行结果完全一致。
 
 ## 5. 当前范围与运行边界

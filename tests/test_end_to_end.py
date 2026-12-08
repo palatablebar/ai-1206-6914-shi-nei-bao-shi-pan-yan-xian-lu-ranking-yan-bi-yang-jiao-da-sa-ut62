@@ -199,6 +199,72 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(summary.empty_candidates_count, 1)
         self.assertEqual(summary.all_zero_gain_count, 1)
 
+    def test_e2e_eval_alignment_flags_stripped_pushes(self) -> None:
+        engine = BoulderRerankEngine(db_path=self.tmp_dir / "eval_align.sqlite")
+        climber = {
+            "member_id": "MEM-ALIGN",
+            "wingspan_cm": 172.0,
+            "max_v_grade": "V4",
+            "flash_v_grade": "V3",
+            "query_time_utc": "2026-12-06T08:00:00Z",
+            "top_k": 8,
+        }
+        out = engine.recommend_single(climber)
+        self.assertTrue(out["accepted"])
+        intercepted = {r["route_id"] for r in out["filtered_strip_routes"]}
+        self.assertIn("BLD-OVH-OLD-013", intercepted)
+        self.assertIn("BLD-SLAB-FUTURE-014", intercepted)
+
+        # Offline eval must align eligibility with the online strip （拆线） records
+        # persisted in the audit ledger, flagging mistakenly pushed invalid routes.
+        sessions = [
+            {
+                "session_id": "EVAL-ALIGN-STRIP",
+                "ranked_route_ids": ["BLD-OVH-OLD-013", "BLD-VERT-004"],
+                "ranked_angle_types": ["overhang", "vertical"],
+                "relevant_sends": {"BLD-VERT-004": 1.0},
+                "k": 2,
+            },
+            {
+                "session_id": "EVAL-ALIGN-CLEAN",
+                "ranked_route_ids": ["BLD-VERT-004"],
+                "ranked_angle_types": ["vertical"],
+                "relevant_sends": {"BLD-VERT-004": 1.0},
+                "k": 2,
+            },
+        ]
+        summary = engine.evaluate_offline_sessions(sessions)
+        flagged = {m.session_id: m.invalid_pushed_route_ids for m in summary.per_session}
+        self.assertEqual(flagged["EVAL-ALIGN-STRIP"], ("BLD-OVH-OLD-013",))
+        self.assertEqual(flagged["EVAL-ALIGN-CLEAN"], ())
+        self.assertEqual(summary.sessions_with_invalid_push_count, 1)
+        self.assertEqual(summary.total_invalid_push_count, 1)
+
+    def test_e2e_recommend_routes_override_order_invariant(self) -> None:
+        import random
+
+        engine = BoulderRerankEngine(db_path=self.tmp_dir / "perm_e2e.sqlite")
+        routes = engine.load_catalog_routes()
+        self.assertGreaterEqual(len(routes), 12)
+        climber = {
+            "member_id": "MEM-PERM",
+            "wingspan_cm": 174.0,
+            "max_v_grade": "V4",
+            "flash_v_grade": "V3",
+            "query_time_utc": "2026-12-06T08:00:00Z",
+            "top_k": 8,
+        }
+        baseline = engine.recommend_single(climber, routes_override=routes)
+        base_ids = [r["route_id"] for r in baseline["recommendations"]]
+        base_reasons = [r["mix_reason"] for r in baseline["recommendations"]]
+        self.assertEqual(len(base_ids), 8)
+        for seed in range(5):
+            shuffled = list(routes)
+            random.Random(seed).shuffle(shuffled)
+            rerun = engine.recommend_single(climber, routes_override=shuffled)
+            self.assertEqual(base_ids, [r["route_id"] for r in rerun["recommendations"]])
+            self.assertEqual(base_reasons, [r["mix_reason"] for r in rerun["recommendations"]])
+
 
 if __name__ == "__main__":
     unittest.main()

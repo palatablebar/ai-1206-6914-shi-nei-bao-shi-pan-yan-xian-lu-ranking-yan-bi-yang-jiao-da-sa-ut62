@@ -64,6 +64,8 @@ def run_demo(db_path: Path, export_path: Path) -> dict[str, Any]:
             "all_zero_gain_count": eval_summary.all_zero_gain_count,
             "mean_ndcg_at_k": eval_summary.mean_ndcg_at_k,
             "mean_mrr": eval_summary.mean_mrr,
+            "sessions_with_invalid_push_count": eval_summary.sessions_with_invalid_push_count,
+            "total_invalid_push_count": eval_summary.total_invalid_push_count,
         },
     }
 

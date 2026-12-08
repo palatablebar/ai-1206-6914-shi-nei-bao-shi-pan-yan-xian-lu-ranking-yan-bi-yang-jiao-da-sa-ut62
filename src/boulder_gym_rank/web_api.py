@@ -202,6 +202,7 @@ class BoulderRequestHandler(BaseHTTPRequestHandler):
                         rerank_score=float(c["rerank_score"]),
                         send_probability=float(c.get("send_probability", 0.5)),
                         v_grade=int(c.get("v_grade", 3)),
+                        setter_id=str(c.get("setter_id", "")),
                     )
                     for c in payload.get("candidates", [])
                 ]
@@ -213,6 +214,7 @@ class BoulderRequestHandler(BaseHTTPRequestHandler):
                     max_consecutive_same_angle=int(
                         payload.get("max_consecutive_same_angle", active_spec.max_consecutive_same_angle)
                     ),
+                    max_consecutive_same_setter=int(payload.get("max_consecutive_same_setter", 1)),
                 )
                 res = engine.angle_mixer.diversify(cands, spec)
                 self._send_json(HTTPStatus.OK, asdict(res))

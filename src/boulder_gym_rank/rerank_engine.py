@@ -285,6 +285,7 @@ class BoulderRerankEngine:
                     rerank_score=combined_score,
                     send_probability=scored.send_probability,
                     v_grade=int(route_by_id[scored.route_id].get("v_grade", 3)),
+                    setter_id=str(route_by_id[scored.route_id].get("setter_id", "")),
                 )
             )
 
@@ -334,6 +335,7 @@ class BoulderRerankEngine:
             "probability_sum": round(rank_res.probability_sum, 8),
             "quota_allocation": asdict(mix_res.allocation),
             "max_consecutive_observed": mix_res.max_consecutive_observed,
+            "max_consecutive_setter_observed": mix_res.max_consecutive_setter_observed,
             "angle_distribution": mix_res.angle_distribution,
             "filtered_strip_routes": [asdict(r) for r in reset_res.filtered_records],
             "isolated_anomalies": anomalies,
@@ -358,5 +360,13 @@ class BoulderRerankEngine:
         return self.rank_logger.export_atomic_json(output_path)
 
     def evaluate_offline_sessions(self, sessions: list[dict[str, Any]]) -> OfflineEvalSummary:
-        """Run offline NDCG@K / MRR / angle coverage evaluation over session logs."""
-        return self.eval_service.evaluate_batch(sessions)
+        """Run offline NDCG@K / MRR / angle coverage evaluation over session logs.
+
+        Eligibility is aligned with the online recommendation strip （拆线） records
+        persisted in the audit ledger, so mistakenly pushed invalid routes are flagged.
+        """
+        known_stripped = {rec.route_id for rec in self.rank_logger.list_intercepts(limit=2000)}
+        return self.eval_service.evaluate_batch(
+            sessions,
+            known_stripped_route_ids=known_stripped,
+        )

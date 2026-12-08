@@ -48,6 +48,14 @@ Given normalized `Decimal` shares $r_c$ ($\sum_c r_c = 1$) and effective slot co
 - `DCG@K`: $\sum_{r=1}^{\min(K, |L|)} \frac{2^{g_r} - 1}{\log_2(r + 1)}$ with duplicate route IDs zero-gained after first appearance.
 - `NDCG@K`: $\operatorname{DCG@K} / \operatorname{IDCG@K}$ when $\operatorname{IDCG@K} > 0$.
 - Degenerate reason codes returning `0.0` safely: `EMPTY_CANDIDATES`, `EMPTY_RELEVANT`, `ALL_ZERO_GAINS`.
+- Eligibility alignment: any ranked route present in the session's `stripped_route_ids` or in the online strip （拆线） intercept records is flagged in `invalid_pushed_route_ids` (deduplicated, rank order, top-K only) with `invalid_push_count`; summaries aggregate `sessions_with_invalid_push_count` and `total_invalid_push_count`.
+
+### 2.6 Wall-Angle Compromise Ladder & Setter Staggering
+The diversification window spans exactly `window_size` consecutive positions including the candidate (only the trailing `window_size - 1` selected entries are inspected). Constraints yield in a fixed order:
+1. **Hard cap (never relaxed)**: per-angle selected count $\le$ allocated quota from §2.4; angles with zero quota are never picked, and availability `0` angles receive no phantom slots.
+2. **Angle sliding window**: relaxed only when no quota-carrying candidate satisfies it (`SLIDING_WINDOW_RELAXED`).
+3. **Same-setter staggering**: consecutive same-`setter_id` entries are avoided when possible (`max_consecutive_same_setter`), relaxed first (`SETTER_STAGGER_RELAXED`); combined relaxation is `SLIDING_WINDOW_AND_SETTER_RELAXED`.
+Every relaxed pick is annotated via `constraint_relaxed=True` and `mix_reason`; unrelaxed picks report `QUOTA_AND_WINDOW_OK`. Selection is invariant under candidate input order (deterministic sort key `(-rerank_score, -send_probability, route_id)`).
 
 ## 3. Degenerate Reason Codes
 | Code | Module | Trigger Condition |

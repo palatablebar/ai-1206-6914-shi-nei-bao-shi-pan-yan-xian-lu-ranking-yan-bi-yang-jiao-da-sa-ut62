@@ -18,6 +18,7 @@ class EvalSessionCase:
     ranked_angle_types: tuple[str, ...]
     relevant_sends: dict[str, float]
     k: int = 8
+    stripped_route_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,8 @@ class SessionEvalMetric:
     angle_entropy: float
     max_consecutive_angle: int
     zero_div_guarded: bool
+    invalid_pushed_route_ids: tuple[str, ...] = ()
+    invalid_push_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -48,3 +51,5 @@ class OfflineEvalSummary:
     mean_angle_coverage: float
     mean_angle_entropy: float
     per_session: tuple[SessionEvalMetric, ...]
+    sessions_with_invalid_push_count: int = 0
+    total_invalid_push_count: int = 0

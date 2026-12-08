@@ -143,6 +143,105 @@ class TestClimbNdcgEval(unittest.TestCase):
         )
         self.assertAlmostEqual(metric.mrr, 1.0 / 3.0, places=6)
 
+    def test_session_stripped_ids_mark_invalid_pushes(self) -> None:
+        metric = self.svc.evaluate_session(
+            {
+                "session_id": "S-STRIP",
+                "ranked_route_ids": ["BLD-1", "BLD-STRIPPED", "BLD-2"],
+                "ranked_angle_types": ["slab", "vertical", "overhang"],
+                "relevant_sends": {"BLD-1": 1.0},
+                "k": 3,
+                "stripped_route_ids": ["BLD-STRIPPED"],
+            }
+        )
+        self.assertEqual(metric.status_code, EVAL_OK)
+        self.assertEqual(metric.invalid_pushed_route_ids, ("BLD-STRIPPED",))
+        self.assertEqual(metric.invalid_push_count, 1)
+
+    def test_online_strip_records_align_eligibility(self) -> None:
+        case = EvalSessionCase(
+            session_id="S-ALIGN",
+            ranked_route_ids=("BLD-OK", "BLD-GONE", "BLD-GONE", "BLD-LATE"),
+            ranked_angle_types=("slab", "vertical", "vertical", "roof"),
+            relevant_sends={"BLD-OK": 1.0},
+            k=3,
+        )
+        metric = self.svc.evaluate_session(
+            case,
+            known_stripped_route_ids={"BLD-GONE", "BLD-LATE"},
+        )
+        # Duplicate push counted once; BLD-LATE sits beyond top-k and is not flagged.
+        self.assertEqual(metric.invalid_pushed_route_ids, ("BLD-GONE",))
+        self.assertEqual(metric.invalid_push_count, 1)
+
+        full_k = self.svc.evaluate_session(
+            EvalSessionCase(
+                session_id="S-ALIGN-K4",
+                ranked_route_ids=case.ranked_route_ids,
+                ranked_angle_types=case.ranked_angle_types,
+                relevant_sends=case.relevant_sends,
+                k=4,
+            ),
+            known_stripped_route_ids={"BLD-GONE", "BLD-LATE"},
+        )
+        self.assertEqual(full_k.invalid_pushed_route_ids, ("BLD-GONE", "BLD-LATE"))
+        self.assertEqual(full_k.invalid_push_count, 2)
+
+    def test_invalid_push_flagged_even_in_degenerate_sessions(self) -> None:
+        metric = self.svc.evaluate_session(
+            {
+                "session_id": "S-EMPTY-REL-STRIP",
+                "ranked_route_ids": ["BLD-GONE"],
+                "ranked_angle_types": ["slab"],
+                "relevant_sends": {},
+                "k": 5,
+                "stripped_route_ids": ["BLD-GONE"],
+            }
+        )
+        self.assertEqual(metric.status_code, EMPTY_RELEVANT)
+        self.assertEqual(metric.invalid_pushed_route_ids, ("BLD-GONE",))
+        self.assertEqual(metric.invalid_push_count, 1)
+
+    def test_batch_summary_aggregates_invalid_push_counts(self) -> None:
+        summary = self.svc.evaluate_batch(
+            [
+                {
+                    "session_id": "OK-STRIP",
+                    "ranked_route_ids": ["R1", "R-GONE"],
+                    "ranked_angle_types": ["slab", "vertical"],
+                    "relevant_sends": {"R1": 1.0},
+                    "k": 2,
+                    "stripped_route_ids": ["R-GONE"],
+                },
+                {
+                    "session_id": "OK-CLEAN",
+                    "ranked_route_ids": ["R1"],
+                    "ranked_angle_types": ["slab"],
+                    "relevant_sends": {"R1": 1.0},
+                    "k": 2,
+                },
+                {
+                    "session_id": "OK-STRIP-2",
+                    "ranked_route_ids": ["R-X", "R-Y"],
+                    "ranked_angle_types": ["roof", "overhang"],
+                    "relevant_sends": {"R-X": 1.0},
+                    "k": 2,
+                },
+            ],
+            known_stripped_route_ids={"R-X", "R-Y"},
+        )
+        self.assertEqual(summary.sessions_with_invalid_push_count, 2)
+        self.assertEqual(summary.total_invalid_push_count, 3)
+        per_session_flags = {m.session_id: m.invalid_push_count for m in summary.per_session}
+        self.assertEqual(per_session_flags["OK-STRIP"], 1)
+        self.assertEqual(per_session_flags["OK-CLEAN"], 0)
+        self.assertEqual(per_session_flags["OK-STRIP-2"], 2)
+
+    def test_empty_batch_has_zero_invalid_push_counts(self) -> None:
+        summary = self.svc.evaluate_batch([], known_stripped_route_ids={"R-GONE"})
+        self.assertEqual(summary.sessions_with_invalid_push_count, 0)
+        self.assertEqual(summary.total_invalid_push_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

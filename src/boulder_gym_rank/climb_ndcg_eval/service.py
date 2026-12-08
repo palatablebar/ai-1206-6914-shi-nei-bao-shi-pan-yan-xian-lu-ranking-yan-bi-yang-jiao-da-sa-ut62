@@ -24,14 +24,26 @@ class ClimbNdcgEvalService:
             raise ValueError("total_angle_categories must be >= 1.")
         self.total_angle_categories = int(total_angle_categories)
 
-    def evaluate_session(self, case: EvalSessionCase | dict[str, Any]) -> SessionEvalMetric:
-        """Compute NDCG@K, MRR, and diversity metrics for one session without ZeroDivisionError."""
+    def evaluate_session(
+        self,
+        case: EvalSessionCase | dict[str, Any],
+        known_stripped_route_ids: Iterable[str] = (),
+    ) -> SessionEvalMetric:
+        """Compute NDCG@K, MRR, and diversity metrics for one session without ZeroDivisionError.
+
+        Eligibility is aligned with the online strip （拆线） records: any ranked route
+        found in ``case.stripped_route_ids`` or ``known_stripped_route_ids`` is flagged
+        in ``invalid_pushed_route_ids`` as a mistakenly pushed invalid route.
+        """
         session = self._coerce_case(case)
         k = max(1, int(session.k))
         ranked_ids = list(session.ranked_route_ids[:k])
         ranked_angles = list(session.ranked_angle_types[:k])
 
         coverage, entropy, max_streak = self._compute_diversity_metrics(ranked_angles)
+        invalid_pushed = self._find_invalid_pushes(
+            ranked_ids, session.stripped_route_ids, known_stripped_route_ids
+        )
 
         if not ranked_ids:
             return SessionEvalMetric(
@@ -43,6 +55,8 @@ class ClimbNdcgEvalService:
                 angle_entropy=0.0,
                 max_consecutive_angle=0,
                 zero_div_guarded=True,
+                invalid_pushed_route_ids=invalid_pushed,
+                invalid_push_count=len(invalid_pushed),
             )
 
         clean_rel = {
@@ -60,6 +74,8 @@ class ClimbNdcgEvalService:
                 angle_entropy=entropy,
                 max_consecutive_angle=max_streak,
                 zero_div_guarded=True,
+                invalid_pushed_route_ids=invalid_pushed,
+                invalid_push_count=len(invalid_pushed),
             )
 
         ideal_gains = sorted((g for g in clean_rel.values() if g > 0.0), reverse=True)[:k]
@@ -74,6 +90,8 @@ class ClimbNdcgEvalService:
                 angle_entropy=entropy,
                 max_consecutive_angle=max_streak,
                 zero_div_guarded=True,
+                invalid_pushed_route_ids=invalid_pushed,
+                invalid_push_count=len(invalid_pushed),
             )
 
         # Deduplicate ranked_ids while preserving position so duplicate IDs cannot inflate DCG.
@@ -103,14 +121,18 @@ class ClimbNdcgEvalService:
             angle_entropy=entropy,
             max_consecutive_angle=max_streak,
             zero_div_guarded=False,
+            invalid_pushed_route_ids=invalid_pushed,
+            invalid_push_count=len(invalid_pushed),
         )
 
     def evaluate_batch(
         self,
         sessions: Iterable[EvalSessionCase | dict[str, Any]],
+        known_stripped_route_ids: Iterable[str] | None = None,
     ) -> OfflineEvalSummary:
         """Evaluate multiple sessions and report separate counts for empty/zero-gain cases."""
-        metrics = [self.evaluate_session(item) for item in sessions]
+        stripped_context = tuple(known_stripped_route_ids or ())
+        metrics = [self.evaluate_session(item, stripped_context) for item in sessions]
         total = len(metrics)
         if total == 0:
             return OfflineEvalSummary(
@@ -124,6 +146,8 @@ class ClimbNdcgEvalService:
                 mean_angle_coverage=0.0,
                 mean_angle_entropy=0.0,
                 per_session=(),
+                sessions_with_invalid_push_count=0,
+                total_invalid_push_count=0,
             )
 
         empty_rel = sum(1 for m in metrics if m.status_code == EMPTY_RELEVANT)
@@ -131,6 +155,8 @@ class ClimbNdcgEvalService:
         all_zero = sum(1 for m in metrics if m.status_code == ALL_ZERO_GAINS)
         evaluable = [m for m in metrics if m.status_code == EVAL_OK]
         non_empty_lists = [m for m in metrics if m.status_code != EMPTY_CANDIDATES]
+        sessions_with_invalid = sum(1 for m in metrics if m.invalid_push_count > 0)
+        total_invalid = sum(m.invalid_push_count for m in metrics)
 
         if evaluable:
             mean_ndcg = sum(m.ndcg_at_k for m in evaluable) / len(evaluable)
@@ -157,6 +183,8 @@ class ClimbNdcgEvalService:
             mean_angle_coverage=round(mean_cov, 8),
             mean_angle_entropy=round(mean_ent, 8),
             per_session=tuple(metrics),
+            sessions_with_invalid_push_count=sessions_with_invalid,
+            total_invalid_push_count=total_invalid,
         )
 
     @staticmethod
@@ -197,6 +225,23 @@ class ClimbNdcgEvalService:
         return round(coverage, 8), round(entropy, 8), best_streak
 
     @staticmethod
+    def _find_invalid_pushes(
+        ranked_ids: list[str],
+        session_stripped_ids: Iterable[str],
+        known_stripped_ids: Iterable[str],
+    ) -> tuple[str, ...]:
+        """Flag ranked routes that were ineligible per the online strip （拆线） records."""
+        stripped = {str(r) for r in session_stripped_ids}
+        stripped.update(str(r) for r in known_stripped_ids)
+        invalid: list[str] = []
+        seen: set[str] = set()
+        for rid in ranked_ids:
+            if rid in stripped and rid not in seen:
+                seen.add(rid)
+                invalid.append(rid)
+        return tuple(invalid)
+
+    @staticmethod
     def _coerce_case(case: EvalSessionCase | dict[str, Any]) -> EvalSessionCase:
         if isinstance(case, EvalSessionCase):
             return case
@@ -208,4 +253,5 @@ class ClimbNdcgEvalService:
             ranked_angle_types=tuple(str(a) for a in (case.get("ranked_angle_types") or ())),
             relevant_sends={str(k): float(v) for k, v in (case.get("relevant_sends") or {}).items()},
             k=int(case.get("k", 8)),
+            stripped_route_ids=tuple(str(r) for r in (case.get("stripped_route_ids") or ())),
         )

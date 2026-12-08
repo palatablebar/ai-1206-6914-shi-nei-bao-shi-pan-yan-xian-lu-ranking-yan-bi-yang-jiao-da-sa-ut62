@@ -111,7 +111,15 @@ def allocate_angle_quotas_decimal(
 
 
 class WallAngleDivMixService:
-    """Diversify ranked boulder routes using conserved angle quotas and sliding-window rules."""
+    """Diversify ranked boulder routes using conserved angle quotas and sliding-window rules.
+
+    Compromise ladder (hardest constraint first):
+    1. Per-angle quota is a HARD cap: selected counts never exceed allocated slots.
+    2. Angle sliding window of exactly ``window_size`` positions is honored when possible.
+    3. Same-setter routes are staggered (never lined up consecutively) when possible.
+    Relaxations happen in reverse order (setter first, then angle window) and every
+    compromised pick is annotated with its reason in ``mix_reason``.
+    """
 
     def diversify(
         self,
@@ -132,6 +140,7 @@ class WallAngleDivMixService:
                 window_violations_after=0,
                 relaxed_count=0,
                 angle_distribution={},
+                max_consecutive_setter_observed=0,
             )
 
         avail_counts: Counter[str] = Counter(c.wall_angle_type for c in pool)
@@ -140,10 +149,14 @@ class WallAngleDivMixService:
             if ang not in ratios:
                 ratios[ang] = Decimal("0")
 
+        # Stripped/filtered routes reshape the rerank pool: every ratio angle gets an
+        # explicit availability (0 when no candidate remains) so quotas redistribute
+        # across available angles instead of leaking into phantom slots.
+        full_availability = {ang: int(avail_counts.get(ang, 0)) for ang in ratios}
         allocation = allocate_angle_quotas_decimal(
             ratios,
             target_k=spec.target_k,
-            available_counts=dict(avail_counts),
+            available_counts=full_availability,
         )
         remaining_quota = dict(allocation.quotas_by_angle)
         selected: list[DiversifiedRouteEntry] = []
@@ -151,10 +164,17 @@ class WallAngleDivMixService:
         target_total = min(spec.target_k, len(pool))
         win_len = max(1, int(spec.window_size))
         max_streak = max(1, int(spec.max_consecutive_same_angle))
+        max_setter_streak = max(1, int(spec.max_consecutive_same_setter))
 
         for pos in range(1, target_total + 1):
-            recent_angles = [e.wall_angle_type for e in selected[-win_len:]]
+            # Window of exactly win_len positions including the candidate: only the
+            # trailing win_len - 1 selected entries participate in the check.
+            if win_len >= 2:
+                recent_angles = [e.wall_angle_type for e in selected[-(win_len - 1):]]
+            else:
+                recent_angles = []
             trailing_same = self._trailing_streak(selected)
+            trailing_setter = self._trailing_setter_streak(selected)
 
             picked, relaxed, reason = self._pick_next_candidate(
                 pool=pool,
@@ -162,7 +182,9 @@ class WallAngleDivMixService:
                 remaining_quota=remaining_quota,
                 recent_angles=recent_angles,
                 trailing_same=trailing_same,
+                trailing_setter=trailing_setter,
                 max_streak=max_streak,
+                max_setter_streak=max_setter_streak,
                 win_len=win_len,
             )
             if picked is None:
@@ -182,11 +204,13 @@ class WallAngleDivMixService:
                     v_grade=int(picked.v_grade),
                     constraint_relaxed=relaxed,
                     mix_reason=reason,
+                    setter_id=picked.setter_id,
                 )
             )
 
         dist = dict(Counter(e.wall_angle_type for e in selected))
         max_obs = self._compute_max_streak(selected)
+        max_setter_obs = self._compute_max_setter_streak(selected)
         win_viols = self._count_window_violations(selected, win_len, max_streak)
         relaxed_cnt = sum(1 for e in selected if e.constraint_relaxed)
 
@@ -197,6 +221,7 @@ class WallAngleDivMixService:
             window_violations_after=win_viols,
             relaxed_count=relaxed_cnt,
             angle_distribution=dist,
+            max_consecutive_setter_observed=max_setter_obs,
         )
 
     @staticmethod
@@ -213,51 +238,72 @@ class WallAngleDivMixService:
         return last_ang, streak
 
     @staticmethod
+    def _trailing_setter_streak(selected: list[DiversifiedRouteEntry]) -> tuple[str | None, int]:
+        if not selected:
+            return None, 0
+        last_setter = selected[-1].setter_id
+        if not last_setter:
+            return None, 0
+        streak = 0
+        for item in reversed(selected):
+            if item.setter_id and item.setter_id == last_setter:
+                streak += 1
+            else:
+                break
+        return last_setter, streak
+
+    @staticmethod
     def _pick_next_candidate(
         pool: list[WallAngleDivMixCandidate],
         used_ids: set[str],
         remaining_quota: dict[str, int],
         recent_angles: list[str],
         trailing_same: tuple[str | None, int],
+        trailing_setter: tuple[str | None, int],
         max_streak: int,
+        max_setter_streak: int,
         win_len: int,
     ) -> tuple[WallAngleDivMixCandidate | None, bool, str]:
         last_ang, streak_len = trailing_same
+        last_setter, setter_streak_len = trailing_setter
         window_counts = Counter(recent_angles)
 
-        def streak_ok(ang: str) -> bool:
+        def angle_window_ok(ang: str) -> bool:
             if last_ang == ang and streak_len >= max_streak:
                 return False
             if win_len >= 2 and window_counts.get(ang, 0) >= max(1, max_streak):
                 return False
             return True
 
-        # Tier 1: Respect both quota remaining > 0 and sliding-window diversity.
+        def setter_ok(setter_id: str) -> bool:
+            if not setter_id or last_setter is None:
+                return True
+            return not (setter_id == last_setter and setter_streak_len >= max_setter_streak)
+
+        def quota_open(cand: WallAngleDivMixCandidate) -> bool:
+            return cand.route_id not in used_ids and remaining_quota.get(cand.wall_angle_type, 0) > 0
+
+        # Tier 1: quota headroom + angle window + setter stagger all respected.
         for cand in pool:
-            if cand.route_id in used_ids:
-                continue
-            if remaining_quota.get(cand.wall_angle_type, 0) > 0 and streak_ok(cand.wall_angle_type):
+            if quota_open(cand) and angle_window_ok(cand.wall_angle_type) and setter_ok(cand.setter_id):
                 return cand, False, "QUOTA_AND_WINDOW_OK"
 
-        # Tier 2: Relax quota preference while still honoring sliding-window non-consecutive rule.
+        # Tier 2: keep quota hard cap and angle window; yield same-setter staggering.
         for cand in pool:
-            if cand.route_id in used_ids:
-                continue
-            if streak_ok(cand.wall_angle_type):
-                return cand, False, "WINDOW_OK_QUOTA_SHIFTED"
+            if quota_open(cand) and angle_window_ok(cand.wall_angle_type):
+                return cand, True, "SETTER_STAGGER_RELAXED"
 
-        # Tier 3: Respect quota even if sliding-window must relax (e.g. homogeneous tail).
+        # Tier 3: keep quota hard cap; yield the angle sliding window, still stagger setters.
         for cand in pool:
-            if cand.route_id in used_ids:
-                continue
-            if remaining_quota.get(cand.wall_angle_type, 0) > 0:
+            if quota_open(cand) and setter_ok(cand.setter_id):
                 return cand, True, "SLIDING_WINDOW_RELAXED"
 
-        # Tier 4: Final fallback to highest remaining candidate so top-K stays full.
+        # Tier 4: keep quota hard cap; yield both window and setter staggering.
         for cand in pool:
-            if cand.route_id not in used_ids:
-                return cand, True, "POOL_FALLBACK_RELAXED"
+            if quota_open(cand):
+                return cand, True, "SLIDING_WINDOW_AND_SETTER_RELAXED"
 
+        # No quota headroom left: the per-angle hard cap forbids any further pick.
         return None, False, "EXHAUSTED"
 
     @staticmethod
@@ -276,6 +322,21 @@ class WallAngleDivMixService:
         return best
 
     @staticmethod
+    def _compute_max_setter_streak(selected: list[DiversifiedRouteEntry]) -> int:
+        best = 0
+        cur = 0
+        prev: str | None = None
+        for entry in selected:
+            if entry.setter_id and entry.setter_id == prev:
+                cur += 1
+            else:
+                prev = entry.setter_id or None
+                cur = 1
+            if cur > best:
+                best = cur
+        return best
+
+    @staticmethod
     def _count_window_violations(
         selected: list[DiversifiedRouteEntry],
         win_len: int,
@@ -283,7 +344,8 @@ class WallAngleDivMixService:
     ) -> int:
         violations = 0
         for idx in range(len(selected)):
-            window = selected[max(0, idx - win_len) : idx + 1]
+            # Exactly win_len consecutive positions ending at idx (inclusive).
+            window = selected[max(0, idx - win_len + 1) : idx + 1]
             counts = Counter(e.wall_angle_type for e in window)
             if counts.get(selected[idx].wall_angle_type, 0) > max_streak:
                 violations += 1
